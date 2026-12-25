@@ -13,6 +13,7 @@ let globalData = [];
 let totalHistoryChartInstance = null;
 let historyChartInstance = null;
 let allocationChartInstance = null;
+let schemeCategoryChartInstance = null;
 let currentTotalDays = "all";
 let currentHistoryValueDays = 30;
 let currentHistoryCostDays = 30;
@@ -22,6 +23,8 @@ let sortCol = null;
 let sortDir = 1; // 1 = asc, -1 = desc
 let searchQuery = "";
 let mfApiRequestId = 0;
+let transactionNavRequestId = 0;
+let transactionNavTimeout = null;
 
 const CHART_CONFIG = {
   tension: 0.4,
@@ -55,6 +58,7 @@ function toggleTheme() {
   if (globalData.length) {
     renderTotalHistoryChart();
     renderAllocationChart();
+    renderSchemeCategoryChart();
   }
 }
 
@@ -71,7 +75,11 @@ function showToast(message, type = "info") {
   const toast = document.createElement("div");
   toast.className = `toast toast-${type}`;
   const icons = { success: "✅", error: "❌", info: "ℹ️", warning: "⚠️" };
-  toast.innerHTML = `<span>${icons[type] || "ℹ️"}</span><span>${message}</span>`;
+  const icon = document.createElement("span");
+  icon.textContent = icons[type] || "ℹ️";
+  const text = document.createElement("span");
+  text.textContent = message;
+  toast.append(icon, text);
   document.getElementById("toast-container").appendChild(toast);
   setTimeout(() => toast.classList.add("show"), 10);
   setTimeout(() => {
@@ -190,6 +198,163 @@ function fetchMfData(id) {
   });
 }
 
+function classifySchemeCategory(category) {
+  const normalized = String(category || "")
+    .toLowerCase()
+    .replace(/&/g, "and")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+  if (!normalized) return "Unclassified";
+
+  if (/\b(gold|silver|commodity)\b/.test(normalized)) return "Gold / Silver";
+  if (/\blarge\s+and\s+mid\s+cap\b/.test(normalized)) return "Large & Mid Cap";
+  if (/\blarge\s+cap\b/.test(normalized)) return "Large Cap";
+  if (/\bmid\s+cap\b/.test(normalized)) return "Mid Cap";
+  if (/\bsmall\s+cap\b/.test(normalized)) return "Small Cap";
+  if (/\bmulti\s+cap\b/.test(normalized)) return "Multi Cap";
+  if (/\bflexi\s+cap\b/.test(normalized)) return "Flexi Cap";
+  if (/\b(debt|liquid|overnight|bond|gilt|duration|credit risk|money market|floater)\b/.test(normalized)) {
+    return "Debt";
+  }
+  if (/\b(hybrid|balanced|multi asset|arbitrage|equity savings)\b/.test(normalized)) {
+    return "Hybrid";
+  }
+  if (/\b(international|overseas|foreign|global)\b/.test(normalized)) {
+    return "International";
+  }
+  if (/\b(index|etf|exchange traded|fund of funds|fof)\b/.test(normalized)) {
+    return "Index / ETF / FoF";
+  }
+  if (/\b(equity|elss|focused|value|contra|dividend|sectoral|thematic)\b/.test(normalized)) {
+    return "Other Equity";
+  }
+  return "Unclassified";
+}
+
+function parseMfDate(dateStr) {
+  const match = /^(\d{1,2})-(\d{1,2})-(\d{4})$/.exec(dateStr || "");
+  if (!match) return null;
+  const [, day, month, year] = match.map(Number);
+  const date = new Date(year, month - 1, day);
+  return date.getFullYear() === year &&
+    date.getMonth() === month - 1 &&
+    date.getDate() === day
+    ? date
+    : null;
+}
+
+function getLatestNavOnOrBefore(navHistory, targetDate) {
+  return navHistory.reduce((latest, entry) => {
+    const date = parseMfDate(entry.date);
+    const nav = Number.parseFloat(entry.nav);
+    if (
+      date &&
+      date <= targetDate &&
+      Number.isFinite(nav) &&
+      nav > 0 &&
+      (!latest || date > latest.date)
+    ) {
+      return { date, nav };
+    }
+    return latest;
+  }, null);
+}
+
+function parseInputDate(dateValue) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateValue || "");
+  if (!match) return null;
+  const [, yearText, monthText, dayText] = match;
+  const year = Number(yearText);
+  const month = Number(monthText);
+  const day = Number(dayText);
+  const targetDate = new Date(year, month - 1, day);
+  if (
+    targetDate.getFullYear() !== year ||
+    targetDate.getMonth() !== month - 1 ||
+    targetDate.getDate() !== day
+  ) {
+    return null;
+  }
+  return targetDate;
+}
+
+function getNavForDate(navHistory, dateValue) {
+  const targetDate = parseInputDate(dateValue);
+  return targetDate ? getLatestNavOnOrBefore(navHistory, targetDate) : null;
+}
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (character) => {
+    const entities = {
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&#39;",
+    };
+    return entities[character];
+  });
+}
+
+function scheduleTransactionNavLookup() {
+  const requestId = ++transactionNavRequestId;
+  clearTimeout(transactionNavTimeout);
+
+  const schemeId = document.getElementById("form-id").value.trim();
+  const dateValue = document.getElementById("form-date").value;
+  const priceInput = document.getElementById("form-price");
+  const status = document.getElementById("nav-status");
+  priceInput.value = "";
+
+  if (!schemeId || !dateValue) {
+    status.textContent = "Enter a scheme code and date to fetch NAV.";
+    return;
+  }
+  if (!/^\d+$/.test(schemeId)) {
+    status.textContent = "Scheme code must contain digits only.";
+    return;
+  }
+
+  status.textContent = "Waiting to fetch NAV…";
+  transactionNavTimeout = setTimeout(
+    () => fetchTransactionNav(schemeId, dateValue, requestId),
+    350,
+  );
+}
+
+async function fetchTransactionNav(schemeId, dateValue, requestId) {
+  const status = document.getElementById("nav-status");
+  status.textContent = "Fetching NAV…";
+  try {
+    const result = await fetchMfData(schemeId);
+    if (requestId !== transactionNavRequestId) return;
+    const nav = getNavForDate(result?.data || [], dateValue);
+    if (!nav) {
+      status.textContent =
+        "No NAV is available on or before this date. Enter the transaction NAV manually.";
+      return;
+    }
+
+    const priceInput = document.getElementById("form-price");
+    if (priceInput.value) {
+      status.textContent = "Manual NAV retained.";
+      return;
+    }
+    priceInput.value = nav.nav.toString();
+    const navDate = nav.date.toLocaleDateString("en-IN", {
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+    });
+    status.textContent = `NAV ${nav.nav} loaded for ${navDate}.`;
+  } catch (error) {
+    if (requestId !== transactionNavRequestId) return;
+    console.error(error);
+    status.textContent =
+      "NAV lookup failed. Check the scheme code or enter the NAV manually.";
+  }
+}
+
 // ─────────────────────────────────────────────
 //  FORM
 // ─────────────────────────────────────────────
@@ -197,6 +362,10 @@ function resetForm() {
   ["form-id", "form-units", "form-price", "form-date"].forEach(
     (id) => (document.getElementById(id).value = ""),
   );
+  ++transactionNavRequestId;
+  clearTimeout(transactionNavTimeout);
+  document.getElementById("nav-status").textContent =
+    "Enter a scheme code and date to fetch NAV.";
   document.getElementById("add-form").classList.add("hidden");
 }
 
@@ -207,8 +376,26 @@ async function submitData() {
   const units = document.getElementById("form-units").value;
   const price = document.getElementById("form-price").value;
 
-  if (!rawDate || !schemeId || !units) {
-    showToast("Please fill all details first.", "warning");
+  if (!rawDate || !schemeId || !units || !price) {
+    showToast("Enter a scheme code, date, units, and transaction NAV.", "warning");
+    return;
+  }
+  if (!/^\d+$/.test(schemeId)) {
+    showToast("Scheme code must contain digits only.", "warning");
+    return;
+  }
+  const unitValue = Number(units);
+  const priceValue = Number(price);
+  if (!Number.isFinite(unitValue) || unitValue === 0) {
+    showToast("Units must be a valid non-zero number.", "warning");
+    return;
+  }
+  if (!Number.isFinite(priceValue) || priceValue <= 0) {
+    showToast("Transaction NAV must be a valid number greater than zero.", "warning");
+    return;
+  }
+  if (!parseInputDate(rawDate)) {
+    showToast("Please enter a valid transaction date.", "warning");
     return;
   }
 
@@ -220,8 +407,8 @@ async function submitData() {
   const payload = {
     date: `${day}/${month}/${year}`,
     id: schemeId,
-    units: parseFloat(units),
-    price: price ? parseFloat(price) : 0,
+    units: unitValue,
+    price: priceValue,
   };
 
   btn.innerText = "Syncing…";
@@ -252,16 +439,18 @@ async function init() {
   setLoading(true);
   try {
     const response = await fetch(`${SHEET_CSV_URL}&cb=${Date.now()}`);
+    if (!response.ok) {
+      throw new Error(`Portfolio sheet returned HTTP ${response.status}.`);
+    }
     const csvText = await response.text();
     const allRows = parseCSV(csvText).slice(1); // skip header
 
     let localTotals = {};
     allRows.forEach((cols) => {
       const [dateStr, id, unitsStr, priceStr, stampStr, nameStr] = cols;
-      if (!id || isNaN(parseFloat(unitsStr))) return;
+      if (!/^\d+$/.test(id) || !Number.isFinite(parseFloat(unitsStr))) return;
       if (!localTotals[id])
         localTotals[id] = {
-          units: 0,
           transactions: [],
           fallbackName: nameStr || id,
         };
@@ -278,6 +467,10 @@ async function init() {
 
     const ids = Object.keys(localTotals);
     if (ids.length === 0) {
+      globalData = [];
+      renderTable();
+      renderAllocationChart();
+      renderSchemeCategoryChart();
       showToast("No fund data found in sheet.", "warning");
       setLoading(false);
       return;
@@ -333,6 +526,7 @@ async function init() {
 
       portfolioArray.push({
         name: json.meta?.scheme_name || localTotals[id].fallbackName,
+        schemeCategory: json.meta?.scheme_category || "",
         code: id,
         units: rUnits,
         invested: netInv,
@@ -347,6 +541,7 @@ async function init() {
     globalData = portfolioArray;
     renderTable();
     renderAllocationChart();
+    renderSchemeCategoryChart();
     showToast(
       failedCount
         ? "Some funds could not be loaded. Check the Apps Script deployment and fund codes."
@@ -450,11 +645,6 @@ function sortIcon(col) {
 // ─────────────────────────────────────────────
 function renderTable() {
   const tbody = document.getElementById("portfolio-body");
-  let gInv = 0,
-    gCur = 0,
-    gPrevTotal = 0,
-    gFlows = [];
-
   const displayData = getSortedFiltered(globalData);
 
   const html = displayData
@@ -466,18 +656,14 @@ function renderTable() {
       const dayRs = curVal - prevVal;
       const dayPct =
         f.prevNav !== 0 ? ((f.currentNav - f.prevNav) / f.prevNav) * 100 : 0;
-      gInv += f.invested;
-      gCur += curVal;
-      gPrevTotal += prevVal;
-      gFlows.push(...f.transactions);
-
       const xirr = safeXIRR([
         ...f.transactions,
         { date: new Date(), amount: curVal },
       ]);
 
+      const safeName = escapeHtml(f.name);
       return `<tr onclick="showHistoryChart('${f.code}', 'all')" title="Click to view fund history">
-        <td><strong>${f.name}</strong><br><span class="code-badge">${f.code}</span></td>
+        <td><strong>${safeName}</strong><br><span class="code-badge">${f.code}</span></td>
         <td>${f.units.toFixed(3)}</td>
         <td>₹${Math.round(f.invested).toLocaleString("en-IN")}</td>
         <td>₹${Math.round(curVal).toLocaleString("en-IN")}</td>
@@ -498,11 +684,6 @@ function renderTable() {
     html ||
     `<tr><td colspan="7" style="text-align:center;padding:30px;opacity:0.5;">No funds match your search.</td></tr>`;
 
-  // ── Summary stats (always from full globalData, not filtered) ──
-  globalData.forEach((f) => {
-    // already accumulated above if not filtered — recalc from full set
-  });
-
   // Recalculate from full globalData for summary
   let tInv = 0,
     tCur = 0,
@@ -521,12 +702,14 @@ function renderTable() {
     "₹" + Math.round(tCur).toLocaleString("en-IN");
 
   const totalProfit = tCur - tInv;
+  const totalProfitPct = tInv > 0 ? (totalProfit / tInv) * 100 : null;
   const profitEl = document.getElementById("total-profit");
   profitEl.className = `stat-value ${totalProfit >= 0 ? "gain" : "loss"}`;
   profitEl.innerText =
     (totalProfit >= 0 ? "+" : "") +
     "₹" +
-    Math.round(totalProfit).toLocaleString("en-IN");
+    Math.round(totalProfit).toLocaleString("en-IN") +
+    ` (${totalProfitPct === null ? "—" : `${totalProfitPct >= 0 ? "+" : ""}${totalProfitPct.toFixed(2)}%`})`;
 
   const dayDiff = tCur - tPrev;
   const dayTotalPct = tPrev !== 0 ? (dayDiff / tPrev) * 100 : 0;
@@ -631,7 +814,21 @@ function updateHistoryPeriod(type, days) {
 }
 
 function renderPerformanceHistory() {
-  if (!globalData.length) return;
+  if (!globalData.length) {
+    [
+      "history-value-amt",
+      "history-value-pct",
+      "history-cost-amt",
+      "history-cost-pct",
+    ].forEach((id) => {
+      const element = document.getElementById(id);
+      if (element) {
+        element.innerText = "—";
+        element.className = "";
+      }
+    });
+    return;
+  }
 
   const currentValue = globalData.reduce(
     (sum, fund) => sum + fund.currentNav * fund.units,
@@ -731,7 +928,11 @@ function updateTotalTime(days, btn) {
 function renderTotalHistoryChart() {
   const modes = getActiveDisplayModes("total-display-mode");
   let allTx = globalData.flatMap((f) => f.transactions);
-  if (allTx.length === 0) return;
+  if (allTx.length === 0) {
+    if (totalHistoryChartInstance) totalHistoryChartInstance.destroy();
+    totalHistoryChartInstance = null;
+    return;
+  }
 
   let start = new Date(Math.min(...allTx.map((t) => t.date)));
   if (currentTotalDays !== "all") {
@@ -767,13 +968,8 @@ function renderTotalHistoryChart() {
           }
         }
       });
-      const dStr = p.date.toLocaleDateString("en-GB").replace(/\//g, "-");
-      const navE = fund.navHistory.find((n) => n.date === dStr);
-      const nav = navE
-        ? parseFloat(navE.nav)
-        : fund.navHistory.length > 0
-          ? parseFloat(fund.navHistory[0].nav)
-          : 0;
+      const navEntry = getLatestNavOnOrBefore(fund.navHistory, p.date);
+      const nav = navEntry?.nav || 0;
       p.inv += rI;
       p.cur += rU * nav;
     });
@@ -887,9 +1083,10 @@ function renderTotalHistoryChart() {
 // ─────────────────────────────────────────────
 function renderAllocationChart() {
   const canvas = document.getElementById("allocationChart");
-  if (!canvas || !globalData.length) return;
-
+  if (!canvas) return;
   if (allocationChartInstance) allocationChartInstance.destroy();
+  allocationChartInstance = null;
+  if (!globalData.length) return;
 
   const isDark = document.documentElement.getAttribute("data-theme") === "dark";
   const tickColor = isDark ? "#94a3b8" : "#64748b";
@@ -942,6 +1139,84 @@ function renderAllocationChart() {
           callbacks: {
             label: (ctx) => {
               const pct = ((ctx.parsed / total) * 100).toFixed(1);
+              return ` ₹${ctx.parsed.toLocaleString("en-IN")} (${pct}%)`;
+            },
+          },
+        },
+      },
+    },
+  });
+}
+
+function renderSchemeCategoryChart() {
+  const canvas = document.getElementById("schemeCategoryChart");
+  if (!canvas) return;
+  if (schemeCategoryChartInstance) schemeCategoryChartInstance.destroy();
+  schemeCategoryChartInstance = null;
+  if (!globalData.length) return;
+
+  const categoryValues = new Map();
+  globalData.forEach((fund) => {
+    const value = fund.currentNav * fund.units;
+    if (value <= 0) return;
+    const category = classifySchemeCategory(fund.schemeCategory);
+    categoryValues.set(category, (categoryValues.get(category) || 0) + value);
+  });
+
+  const entries = Array.from(categoryValues.entries()).sort(
+    (a, b) => b[1] - a[1],
+  );
+  if (!entries.length) return;
+
+  const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+  const tickColor = isDark ? "#94a3b8" : "#64748b";
+  const palette = [
+    "#6366f1",
+    "#a855f7",
+    "#ec4899",
+    "#f97316",
+    "#eab308",
+    "#22c55e",
+    "#14b8a6",
+    "#3b82f6",
+    "#f43f5e",
+    "#8b5cf6",
+    "#64748b",
+    "#06b6d4",
+  ];
+  const total = entries.reduce((sum, entry) => sum + entry[1], 0);
+
+  schemeCategoryChartInstance = new Chart(canvas.getContext("2d"), {
+    type: "doughnut",
+    data: {
+      labels: entries.map(([category]) => category),
+      datasets: [
+        {
+          data: entries.map(([, value]) => Math.round(value)),
+          backgroundColor: entries.map((_, index) => palette[index % palette.length]),
+          borderWidth: 2,
+          borderColor: isDark ? "#1e293b" : "#fff",
+        },
+      ],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      cutout: "65%",
+      plugins: {
+        legend: {
+          position: "right",
+          labels: {
+            color: tickColor,
+            font: { size: 11, weight: "700" },
+            padding: 14,
+            boxWidth: 12,
+          },
+        },
+        tooltip: {
+          callbacks: {
+            label: (ctx) => {
+              const pct = ((entries[ctx.dataIndex][1] / total) * 100).toFixed(1);
               return ` ₹${ctx.parsed.toLocaleString("en-IN")} (${pct}%)`;
             },
           },

@@ -327,6 +327,11 @@ body {
   border-color: var(--primary);
   box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.1);
 }
+.nav-status {
+  margin: 10px 0 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
 
 /* ── CARD ── */
 .form-card {
@@ -343,6 +348,12 @@ body {
   flex-wrap: wrap;
   gap: 10px;
   margin-bottom: 16px;
+}
+.chart-note {
+  margin: -8px 0 14px;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.5;
 }
 .controls-group {
   display: flex;

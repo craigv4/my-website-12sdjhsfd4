@@ -44,11 +44,19 @@
           <div class="input-grid">
             <div class="input-group">
               <label>Scheme Code</label>
-              <input type="text" id="form-id" placeholder="e.g. 120503" />
+              <input
+                type="text"
+                id="form-id"
+                inputmode="numeric"
+                placeholder="e.g. 120503"
+                oninput="scheduleTransactionNavLookup()" />
             </div>
             <div class="input-group">
               <label>Date</label>
-              <input type="date" id="form-date" />
+              <input
+                type="date"
+                id="form-date"
+                oninput="scheduleTransactionNavLookup()" />
             </div>
             <div class="input-group">
               <label>Units</label>
@@ -78,6 +86,9 @@
               </button>
             </div>
           </div>
+          <p id="nav-status" class="nav-status" aria-live="polite">
+            Enter a scheme code and date to fetch NAV.
+          </p>
         </div>
       </div>
 
@@ -250,6 +261,21 @@
           </div>
           <div class="line-chart-container">
             <canvas id="allocationChart"></canvas>
+          </div>
+        </div>
+
+        <div class="form-card flex-chart">
+          <div class="chart-header">
+            <h2 style="margin: 0; font-size: 1.1rem">
+              Allocation by Scheme Category
+            </h2>
+          </div>
+          <p class="chart-note">
+            Approximation based on each fund’s scheme category, not its
+            underlying holdings. Hybrid funds are grouped as Hybrid.
+          </p>
+          <div class="line-chart-container">
+            <canvas id="schemeCategoryChart"></canvas>
           </div>
         </div>
       </div>
