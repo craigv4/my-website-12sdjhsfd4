@@ -207,6 +207,16 @@
                   Net Gain
                 </button>
               </div>
+                <select
+                  id="total-chart-interval"
+                  class="chart-select"
+                  onchange="updateTotalInterval(this.value)"
+                  title="Chart timeline interval"
+                  aria-label="Chart timeline interval">
+                  <option value="daily">Daily</option>
+                  <option value="weekly">Weekly</option>
+                  <option value="monthly" selected>Monthly</option>
+                </select>
               <div class="filter-group" id="total-filters">
                 <button class="filter-btn" onclick="updateTotalTime(7, this)">
                   1W
@@ -264,20 +274,6 @@
           </div>
         </div>
 
-        <div class="form-card flex-chart">
-          <div class="chart-header">
-            <h2 style="margin: 0; font-size: 1.1rem">
-              Allocation by Scheme Category
-            </h2>
-          </div>
-          <p class="chart-note">
-            Approximation based on each fund’s scheme category, not its
-            underlying holdings. Hybrid funds are grouped as Hybrid.
-          </p>
-          <div class="line-chart-container">
-            <canvas id="schemeCategoryChart"></canvas>
-          </div>
-        </div>
       </div>
 
       <!-- ── PORTFOLIO TABLE ── -->
@@ -353,6 +349,15 @@
                 Net Gain
               </button>
             </div>
+            <select
+            id="fund-chart-interval"
+            class="chart-select"
+            title="Chart timeline interval"
+            aria-label="Chart timeline interval">
+            <option value="daily">Daily</option>
+            <option value="weekly">Weekly</option>
+            <option value="monthly" selected>Monthly</option>
+            </select>
             <div class="filter-group" id="fund-filters"></div>
             <button
               class="chart-expand-btn"

@@ -13,18 +13,20 @@ let globalData = [];
 let totalHistoryChartInstance = null;
 let historyChartInstance = null;
 let allocationChartInstance = null;
-let schemeCategoryChartInstance = null;
 let currentTotalDays = "all";
 let currentHistoryValueDays = 30;
 let currentHistoryCostDays = 30;
 let currentFundDays = "all";
 let currentHistoryCode = null;
+let currentTotalInterval = "monthly";
+let currentFundInterval = "monthly";
 let sortCol = null;
 let sortDir = 1; // 1 = asc, -1 = desc
 let searchQuery = "";
 let mfApiRequestId = 0;
 let transactionNavRequestId = 0;
 let transactionNavTimeout = null;
+const fundXirrCache = new WeakMap();
 
 const CHART_CONFIG = {
   tension: 0.4,
@@ -58,7 +60,8 @@ function toggleTheme() {
   if (globalData.length) {
     renderTotalHistoryChart();
     renderAllocationChart();
-    renderSchemeCategoryChart();
+    if (currentHistoryCode)
+      showHistoryChart(currentHistoryCode, currentFundDays);
   }
 }
 
@@ -196,39 +199,6 @@ function fetchMfData(id) {
     script.src = url.toString();
     document.head.appendChild(script);
   });
-}
-
-function classifySchemeCategory(category) {
-  const normalized = String(category || "")
-    .toLowerCase()
-    .replace(/&/g, "and")
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
-  if (!normalized) return "Unclassified";
-
-  if (/\b(gold|silver|commodity)\b/.test(normalized)) return "Gold / Silver";
-  if (/\blarge\s+and\s+mid\s+cap\b/.test(normalized)) return "Large & Mid Cap";
-  if (/\blarge\s+cap\b/.test(normalized)) return "Large Cap";
-  if (/\bmid\s+cap\b/.test(normalized)) return "Mid Cap";
-  if (/\bsmall\s+cap\b/.test(normalized)) return "Small Cap";
-  if (/\bmulti\s+cap\b/.test(normalized)) return "Multi Cap";
-  if (/\bflexi\s+cap\b/.test(normalized)) return "Flexi Cap";
-  if (/\b(debt|liquid|overnight|bond|gilt|duration|credit risk|money market|floater)\b/.test(normalized)) {
-    return "Debt";
-  }
-  if (/\b(hybrid|balanced|multi asset|arbitrage|equity savings)\b/.test(normalized)) {
-    return "Hybrid";
-  }
-  if (/\b(international|overseas|foreign|global)\b/.test(normalized)) {
-    return "International";
-  }
-  if (/\b(index|etf|exchange traded|fund of funds|fof)\b/.test(normalized)) {
-    return "Index / ETF / FoF";
-  }
-  if (/\b(equity|elss|focused|value|contra|dividend|sectoral|thematic)\b/.test(normalized)) {
-    return "Other Equity";
-  }
-  return "Unclassified";
 }
 
 function parseMfDate(dateStr) {
@@ -470,7 +440,6 @@ async function init() {
       globalData = [];
       renderTable();
       renderAllocationChart();
-      renderSchemeCategoryChart();
       showToast("No fund data found in sheet.", "warning");
       setLoading(false);
       return;
@@ -526,7 +495,6 @@ async function init() {
 
       portfolioArray.push({
         name: json.meta?.scheme_name || localTotals[id].fallbackName,
-        schemeCategory: json.meta?.scheme_category || "",
         code: id,
         units: rUnits,
         invested: netInv,
@@ -541,7 +509,6 @@ async function init() {
     globalData = portfolioArray;
     renderTable();
     renderAllocationChart();
-    renderSchemeCategoryChart();
     showToast(
       failedCount
         ? "Some funds could not be loaded. Check the Apps Script deployment and fund codes."
@@ -564,7 +531,7 @@ async function init() {
 // ─────────────────────────────────────────────
 function onSearch(val) {
   searchQuery = val.toLowerCase();
-  renderTable();
+  renderTable(false);
 }
 
 function onSort(col) {
@@ -574,7 +541,7 @@ function onSort(col) {
     sortCol = col;
     sortDir = 1;
   }
-  renderTable();
+  renderTable(false);
 }
 
 function getSortedFiltered(data) {
@@ -617,14 +584,8 @@ function getSortedFiltered(data) {
         vb = b.currentNav * b.units - b.invested;
         break;
       case "xirr":
-        va = safeXIRR([
-          ...a.transactions,
-          { date: new Date(), amount: a.currentNav * a.units },
-        ]);
-        vb = safeXIRR([
-          ...b.transactions,
-          { date: new Date(), amount: b.currentNav * b.units },
-        ]);
+        va = getFundXIRR(a);
+        vb = getFundXIRR(b);
         break;
       default:
         return 0;
@@ -643,7 +604,7 @@ function sortIcon(col) {
 // ─────────────────────────────────────────────
 //  RENDER TABLE
 // ─────────────────────────────────────────────
-function renderTable() {
+function renderTable(updateSummary = true) {
   const tbody = document.getElementById("portfolio-body");
   const displayData = getSortedFiltered(globalData);
 
@@ -656,10 +617,7 @@ function renderTable() {
       const dayRs = curVal - prevVal;
       const dayPct =
         f.prevNav !== 0 ? ((f.currentNav - f.prevNav) / f.prevNav) * 100 : 0;
-      const xirr = safeXIRR([
-        ...f.transactions,
-        { date: new Date(), amount: curVal },
-      ]);
+      const xirr = getFundXIRR(f);
 
       const safeName = escapeHtml(f.name);
       return `<tr onclick="showHistoryChart('${f.code}', 'all')" title="Click to view fund history">
@@ -683,6 +641,8 @@ function renderTable() {
   tbody.innerHTML =
     html ||
     `<tr><td colspan="7" style="text-align:center;padding:30px;opacity:0.5;">No funds match your search.</td></tr>`;
+
+  if (!updateSummary) return;
 
   // Recalculate from full globalData for summary
   let tInv = 0,
@@ -925,6 +885,40 @@ function updateTotalTime(days, btn) {
   renderTotalHistoryChart();
 }
 
+function updateTotalInterval(interval) {
+  currentTotalInterval = interval;
+  renderTotalHistoryChart();
+}
+
+function updateFundInterval(interval) {
+  currentFundInterval = interval;
+  const intervalSelect = document.getElementById("fund-chart-interval");
+  if (intervalSelect) intervalSelect.value = interval;
+  if (currentHistoryCode) {
+    showHistoryChart(currentHistoryCode, currentFundDays);
+  }
+}
+
+function aggregateChartRecords(records, interval) {
+  if (interval === "daily") return records;
+
+  const buckets = new Map();
+  records.forEach((record) => {
+    let key;
+    if (interval === "monthly") {
+      key = `${record.date.getFullYear()}-${record.date.getMonth()}`;
+    } else {
+      const weekStart = new Date(record.date);
+      const day = weekStart.getDay();
+      weekStart.setDate(weekStart.getDate() - (day === 0 ? 6 : day - 1));
+      weekStart.setHours(0, 0, 0, 0);
+      key = `${weekStart.getFullYear()}-${weekStart.getMonth()}-${weekStart.getDate()}`;
+    }
+    buckets.set(key, record);
+  });
+  return Array.from(buckets.values()).sort((a, b) => a.date - b.date);
+}
+
 function renderTotalHistoryChart() {
   const modes = getActiveDisplayModes("total-display-mode");
   let allTx = globalData.flatMap((f) => f.transactions);
@@ -941,37 +935,61 @@ function renderTotalHistoryChart() {
     if (fDate > start) start = fDate;
   }
 
-  let master = new Map();
-  globalData.forEach((f) =>
-    f.navHistory.forEach((e) => {
-      const [d, m, y] = e.date.split("-");
-      const dObj = new Date(y, m - 1, d);
-      if (dObj >= start)
-        master.set(dObj.toDateString(), { date: dObj, inv: 0, cur: 0 });
-    }),
-  );
+  const dates = new Map();
+  const fundHistories = globalData.map((fund) => {
+    const navHistory = fund.navHistory
+      .map((entry) => ({
+        date: parseMfDate(entry.date),
+        nav: Number.parseFloat(entry.nav),
+      }))
+      .filter(
+        (entry) => entry.date && Number.isFinite(entry.nav) && entry.nav > 0,
+      )
+      .sort((a, b) => a.date - b.date);
 
-  const sorted = Array.from(master.values()).sort((a, b) => a.date - b.date);
-  sorted.forEach((p) => {
-    globalData.forEach((fund) => {
-      let rU = 0,
-        rI = 0;
-      fund.transactions.forEach((tx) => {
-        if (tx.date <= p.date) {
-          if (tx.units > 0) {
-            rI += Math.abs(tx.amount);
-            rU += tx.units;
-          } else {
-            const avg = rU > 0 ? rI / rU : 0;
-            rI -= avg * Math.abs(tx.units);
-            rU += tx.units;
-          }
+    navHistory.forEach((entry) => {
+      if (entry.date >= start) dates.set(entry.date.getTime(), entry.date);
+    });
+
+    return { fund, navHistory };
+  });
+
+  const sorted = Array.from(dates.values())
+    .sort((a, b) => a - b)
+    .map((date) => ({ date, inv: 0, cur: 0 }));
+
+  fundHistories.forEach(({ fund, navHistory }) => {
+    let navIndex = 0;
+    let transactionIndex = 0;
+    let units = 0;
+    let invested = 0;
+    let latestNav = 0;
+
+    sorted.forEach((point) => {
+      while (
+        transactionIndex < fund.transactions.length &&
+        fund.transactions[transactionIndex].date <= point.date
+      ) {
+        const transaction = fund.transactions[transactionIndex++];
+        if (transaction.units > 0) {
+          invested += Math.abs(transaction.amount);
+          units += transaction.units;
+        } else {
+          const averageCost = units > 0 ? invested / units : 0;
+          invested -= averageCost * Math.abs(transaction.units);
+          units += transaction.units;
         }
-      });
-      const navEntry = getLatestNavOnOrBefore(fund.navHistory, p.date);
-      const nav = navEntry?.nav || 0;
-      p.inv += rI;
-      p.cur += rU * nav;
+      }
+
+      while (
+        navIndex < navHistory.length &&
+        navHistory[navIndex].date <= point.date
+      ) {
+        latestNav = navHistory[navIndex++].nav;
+      }
+
+      point.inv += invested;
+      point.cur += units * latestNav;
     });
   });
 
@@ -981,12 +999,13 @@ function renderTotalHistoryChart() {
   const gridColor = isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.05)";
   const tickColor = isDark ? "#94a3b8" : "#64748b";
 
-  const profitSeries = sorted.map((p) => Math.round(p.cur - p.inv));
+  const chartRecords = aggregateChartRecords(sorted, currentTotalInterval);
+  const chartProfitSeries = chartRecords.map((p) => Math.round(p.cur - p.inv));
   const ds = [];
   if (modes.includes("value")) {
     ds.push({
       label: "Value",
-      data: sorted.map((p) => Math.round(p.cur)),
+      data: chartRecords.map((p) => Math.round(p.cur)),
       borderColor: CHART_CONFIG.valueColor,
       borderWidth: CHART_CONFIG.borderWidth,
       tension: CHART_CONFIG.tension,
@@ -998,7 +1017,7 @@ function renderTotalHistoryChart() {
   if (modes.includes("cost")) {
     ds.push({
       label: "Cost",
-      data: sorted.map((p) => Math.round(p.inv)),
+      data: chartRecords.map((p) => Math.round(p.inv)),
       borderColor: CHART_CONFIG.costColor,
       borderWidth: CHART_CONFIG.costWidth,
       tension: 0,
@@ -1009,7 +1028,7 @@ function renderTotalHistoryChart() {
   if (modes.includes("profit")) {
     ds.push({
       label: "Net Gain",
-      data: profitSeries,
+      data: chartProfitSeries,
       borderColor: "#10b981",
       borderWidth: CHART_CONFIG.borderWidth,
       tension: CHART_CONFIG.tension,
@@ -1020,7 +1039,7 @@ function renderTotalHistoryChart() {
   if (ds.length === 0) {
     ds.push({
       label: "Value",
-      data: sorted.map((p) => Math.round(p.cur)),
+      data: chartRecords.map((p) => Math.round(p.cur)),
       borderColor: CHART_CONFIG.valueColor,
       borderWidth: CHART_CONFIG.borderWidth,
       tension: CHART_CONFIG.tension,
@@ -1035,7 +1054,7 @@ function renderTotalHistoryChart() {
     {
       type: "line",
       data: {
-        labels: sorted.map((p) =>
+        labels: chartRecords.map((p) =>
           p.date.toLocaleDateString("en-IN", {
             day: "2-digit",
             month: "short",
@@ -1148,84 +1167,6 @@ function renderAllocationChart() {
   });
 }
 
-function renderSchemeCategoryChart() {
-  const canvas = document.getElementById("schemeCategoryChart");
-  if (!canvas) return;
-  if (schemeCategoryChartInstance) schemeCategoryChartInstance.destroy();
-  schemeCategoryChartInstance = null;
-  if (!globalData.length) return;
-
-  const categoryValues = new Map();
-  globalData.forEach((fund) => {
-    const value = fund.currentNav * fund.units;
-    if (value <= 0) return;
-    const category = classifySchemeCategory(fund.schemeCategory);
-    categoryValues.set(category, (categoryValues.get(category) || 0) + value);
-  });
-
-  const entries = Array.from(categoryValues.entries()).sort(
-    (a, b) => b[1] - a[1],
-  );
-  if (!entries.length) return;
-
-  const isDark = document.documentElement.getAttribute("data-theme") === "dark";
-  const tickColor = isDark ? "#94a3b8" : "#64748b";
-  const palette = [
-    "#6366f1",
-    "#a855f7",
-    "#ec4899",
-    "#f97316",
-    "#eab308",
-    "#22c55e",
-    "#14b8a6",
-    "#3b82f6",
-    "#f43f5e",
-    "#8b5cf6",
-    "#64748b",
-    "#06b6d4",
-  ];
-  const total = entries.reduce((sum, entry) => sum + entry[1], 0);
-
-  schemeCategoryChartInstance = new Chart(canvas.getContext("2d"), {
-    type: "doughnut",
-    data: {
-      labels: entries.map(([category]) => category),
-      datasets: [
-        {
-          data: entries.map(([, value]) => Math.round(value)),
-          backgroundColor: entries.map((_, index) => palette[index % palette.length]),
-          borderWidth: 2,
-          borderColor: isDark ? "#1e293b" : "#fff",
-        },
-      ],
-    },
-    options: {
-      responsive: true,
-      maintainAspectRatio: false,
-      cutout: "65%",
-      plugins: {
-        legend: {
-          position: "right",
-          labels: {
-            color: tickColor,
-            font: { size: 11, weight: "700" },
-            padding: 14,
-            boxWidth: 12,
-          },
-        },
-        tooltip: {
-          callbacks: {
-            label: (ctx) => {
-              const pct = ((entries[ctx.dataIndex][1] / total) * 100).toFixed(1);
-              return ` ₹${ctx.parsed.toLocaleString("en-IN")} (${pct}%)`;
-            },
-          },
-        },
-      },
-    },
-  });
-}
-
 // ─────────────────────────────────────────────
 //  FUND HISTORY CHART
 // ─────────────────────────────────────────────
@@ -1237,6 +1178,8 @@ function showHistoryChart(code, days = "all") {
   document.getElementById("history-fund-name").innerText = fund.name;
 
   currentHistoryCode = code;
+  const intervalSelect = document.getElementById("fund-chart-interval");
+  if (intervalSelect) intervalSelect.value = currentFundInterval;
 
   const filterArr = [7, 30, 90, 180, 365, 1095, "all"];
   const lbls = ["1W", "1M", "3M", "6M", "1Y", "3Y", "ALL"];
@@ -1257,41 +1200,58 @@ function showHistoryChart(code, days = "all") {
 
   const timeline = fund.navHistory
     .map((d) => {
-      const [day, month, year] = d.date.split("-");
-      return { date: new Date(year, month - 1, day), nav: parseFloat(d.nav) };
+      const date = parseMfDate(d.date);
+      const nav = Number.parseFloat(d.nav);
+      return date && Number.isFinite(nav) && nav > 0 ? { date, nav } : null;
     })
-    .filter((d) => d.date >= chartStart)
+    .filter((entry) => entry !== null && entry.date >= chartStart)
     .sort((a, b) => a.date - b.date);
 
-  let labels = [],
-    costData = [],
-    valueData = [];
+  let costData = [];
+  let valueData = [];
+  let transactionIndex = 0;
+  let units = 0;
+  let invested = 0;
   timeline.forEach((tp) => {
-    let rU = 0,
-      rI = 0;
-    fund.transactions.forEach((tx) => {
-      if (tx.date <= tp.date) {
-        if (tx.units > 0) {
-          rI += Math.abs(tx.amount);
-          rU += tx.units;
-        } else {
-          const avg = rU > 0 ? rI / rU : 0;
-          rI -= avg * Math.abs(tx.units);
-          rU += tx.units;
-        }
+    while (
+      transactionIndex < fund.transactions.length &&
+      fund.transactions[transactionIndex].date <= tp.date
+    ) {
+      const transaction = fund.transactions[transactionIndex++];
+      if (transaction.units > 0) {
+        invested += Math.abs(transaction.amount);
+        units += transaction.units;
+      } else {
+        const averageCost = units > 0 ? invested / units : 0;
+        invested -= averageCost * Math.abs(transaction.units);
+        units += transaction.units;
       }
-    });
-    labels.push(
-      tp.date.toLocaleDateString("en-IN", {
-        day: "2-digit",
-        month: "short",
-        year: "2-digit",
-      }),
-    );
-    costData.push(Math.round(rI));
-    valueData.push(Math.round(rU * tp.nav));
+    }
+    costData.push(Math.round(invested));
+    valueData.push(Math.round(units * tp.nav));
   });
   const profitData = valueData.map((val, idx) => val - costData[idx]);
+  const chartRecords = aggregateChartRecords(
+    timeline.map((tp, index) => ({
+      date: tp.date,
+      nav: tp.nav,
+      cost: costData[index],
+      value: valueData[index],
+      profit: profitData[index],
+    })),
+    currentFundInterval,
+  );
+  const chartLabels = chartRecords.map((record) =>
+    record.date.toLocaleDateString("en-IN", {
+      day: "2-digit",
+      month: "short",
+      year: "2-digit",
+    }),
+  );
+  const chartCostData = chartRecords.map((record) => record.cost);
+  const chartValueData = chartRecords.map((record) => record.value);
+  const chartProfitData = chartRecords.map((record) => record.profit);
+  const chartNavData = chartRecords.map((record) => record.nav);
 
   if (historyChartInstance) historyChartInstance.destroy();
 
@@ -1304,7 +1264,7 @@ function showHistoryChart(code, days = "all") {
   if (modes.includes("value")) {
     ds.push({
       label: "Value",
-      data: valueData,
+      data: chartValueData,
       borderColor: CHART_CONFIG.valueColor,
       borderWidth: CHART_CONFIG.borderWidth,
       tension: CHART_CONFIG.tension,
@@ -1316,7 +1276,7 @@ function showHistoryChart(code, days = "all") {
   if (modes.includes("cost")) {
     ds.push({
       label: "Cost",
-      data: costData,
+      data: chartCostData,
       borderColor: CHART_CONFIG.costColor,
       borderWidth: CHART_CONFIG.costWidth,
       fill: false,
@@ -1327,7 +1287,7 @@ function showHistoryChart(code, days = "all") {
   if (modes.includes("profit")) {
     ds.push({
       label: "Net Gain",
-      data: profitData,
+      data: chartProfitData,
       borderColor: "#10b981",
       borderWidth: CHART_CONFIG.borderWidth,
       tension: CHART_CONFIG.tension,
@@ -1338,7 +1298,7 @@ function showHistoryChart(code, days = "all") {
   if (modes.includes("nav")) {
     ds.push({
       label: "NAV",
-      data: timeline.map((tp) => tp.nav),
+      data: chartNavData,
       borderColor: "#10b981",
       borderWidth: CHART_CONFIG.borderWidth,
       tension: CHART_CONFIG.tension,
@@ -1349,7 +1309,7 @@ function showHistoryChart(code, days = "all") {
   if (ds.length === 0) {
     ds.push({
       label: "Value",
-      data: valueData,
+      data: chartValueData,
       borderColor: CHART_CONFIG.valueColor,
       borderWidth: CHART_CONFIG.borderWidth,
       tension: CHART_CONFIG.tension,
@@ -1363,7 +1323,7 @@ function showHistoryChart(code, days = "all") {
     document.getElementById("historyChart").getContext("2d"),
     {
       type: "line",
-      data: { labels, datasets: ds },
+      data: { labels: chartLabels, datasets: ds },
       options: {
         responsive: true,
         maintainAspectRatio: false,
@@ -1451,10 +1411,7 @@ function exportCSV() {
     const curVal = f.currentNav * f.units;
     const retRs = curVal - f.invested;
     const retPct = f.invested > 0 ? (retRs / f.invested) * 100 : 0;
-    const xirr = safeXIRR([
-      ...f.transactions,
-      { date: new Date(), amount: curVal },
-    ]);
+    const xirr = getFundXIRR(f);
     return [
       `"${f.name}"`,
       f.code,
@@ -1492,6 +1449,26 @@ function safeXIRR(cf) {
   }
 }
 
+function getFundXIRR(fund) {
+  const currentValue = fund.currentNav * fund.units;
+  const today = new Date().toDateString();
+  const cached = fundXirrCache.get(fund);
+  if (
+    cached &&
+    cached.currentValue === currentValue &&
+    cached.today === today
+  ) {
+    return cached.value;
+  }
+
+  const value = safeXIRR([
+    ...fund.transactions,
+    { date: new Date(), amount: currentValue },
+  ]);
+  fundXirrCache.set(fund, { currentValue, today, value });
+  return value;
+}
+
 function calculateXIRR(cf) {
   let x = 0.1;
   for (let i = 0; i < 200; i++) {
@@ -1516,4 +1493,10 @@ function calculateXIRR(cf) {
 //  BOOTSTRAP
 // ─────────────────────────────────────────────
 initTheme();
+const fundIntervalSelect = document.getElementById("fund-chart-interval");
+if (fundIntervalSelect) {
+  fundIntervalSelect.addEventListener("change", (event) => {
+    updateFundInterval(event.target.value);
+  });
+}
 init();
